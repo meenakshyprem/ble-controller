@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b4f6c">
+<title>BLE Controller</title>
+<link rel="manifest" href="manifest.json">
+<style>
+:root{color-scheme:light dark;--bg:#eef4f6;--card:#fff;--ink:#102a35;--line:#b9ccd4;--blue:#0b4f6c;--on:#15803d}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1b22;--card:#152a34;--ink:#e6f1f5;--line:#34505c;--blue:#2b7a9b}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:480px;padding:16px;font:16px system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+h1{margin:0;font-size:1.5rem}h2{font-size:1rem;margin:0 0 10px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-top:12px}
+button,input[type=text]{font:inherit;min-height:46px;border-radius:8px;border:1px solid var(--line)}
+button{background:var(--blue);color:#fff;width:100%;margin-top:8px}
+input[type=text],input[type=range]{width:100%;padding:8px;background:var(--card);color:var(--ink)}
+button:disabled{opacity:.4}
+#state{display:flex;gap:8px;align-items:center;margin:6px 0}
+#dot{width:12px;height:12px;border-radius:50%;background:#999}
+.live #dot{background:var(--on)}
+.row{display:flex;gap:8px}
+pre{white-space:pre-wrap;word-break:break-all;max-height:180px;overflow:auto;margin:0;font-size:.8rem}
+#chat{display:flex;flex-direction:column;gap:6px;min-height:80px;max-height:240px;overflow:auto;margin-bottom:8px}
+#chat p{margin:0;padding:8px 12px;border-radius:12px;max-width:80%;word-break:break-word;border:1px solid var(--line);align-self:flex-start}
+#chat p.me{align-self:flex-end;background:var(--blue);color:#fff}
+#send{width:auto;margin:0;padding:0 18px}
+body{font-family:system-ui,sans-serif}
+header{background:linear-gradient(135deg,#0b4f6c,#5b3fa8);color:#fff;border-radius:18px;padding:18px;text-align:center}
+.live #dot{background:#4ade80;animation:pulse 1.5s infinite}
+#state{justify-content:center;margin:6px 0 0}
+@keyframes pulse{50%{box-shadow:0 0 0 7px #4ade8040}}
+#lamp{width:96px;height:96px;margin:16px auto 8px;border-radius:50%;display:grid;place-items:center;border:1px solid #ffffff55;background:#ffffff14;color:#cbd5e1;transition:.3s}
+section{border-radius:18px}
+button{border:0;border-radius:12px;font-weight:600;transition:transform .1s}
+button:active:not(:disabled){transform:scale(.95)}
+[data-cmd="1"]{background:#15803d}[data-cmd="0"]{background:#b91c1c}
+input[type=range]{accent-color:#eab308}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+<h1>BLE Controller</h1>
+<div id="lamp" role="img" aria-label="Lamp preview"><svg viewBox="0 0 24 24" width="52" height="52" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2V16h5v-.1c0-.8.4-1.5 1-2A6 6 0 0 0 12 3Z"/></svg></div>
+<div id="state"><span id="dot"></span><span id="stateText" aria-live="polite">Not connected</span></div>
+</header>
+<section>
+  <label><input type="checkbox" id="all"> Show all nearby devices</label>
+  <button id="connect">Connect to device</button>
+  <button id="disconnect" disabled>Disconnect</button>
+</section>
+<section>
+  <h2>Messages</h2>
+  <div id="chat" aria-live="polite"></div>
+  <div class="row"><input type="text" id="msg" class="ctl" maxlength="20" placeholder="Type a message" disabled><button id="send" class="ctl" disabled>Send</button></div>
+</section>
+<section>
+  <h2>Control</h2>
+  <div class="row"><button class="ctl" data-cmd="1" disabled>Turn on</button><button class="ctl" data-cmd="0" disabled>Turn off</button></div>
+  <p><label for="level">Level: <b id="levelOut">50</b>%</label><input type="range" id="level" min="0" max="100" value="50" class="ctl" disabled></p>
+</section>
+<section>
+  <h2>Configure</h2>
+  <label for="cfg">Device setting (text)</label>
+  <input type="text" id="cfg" class="ctl" maxlength="20" placeholder="e.g. name=Lamp1" disabled>
+  <div class="row"><button class="ctl" id="read" disabled>Read setting</button><button class="ctl" id="save" disabled>Save setting</button></div>
+</section>
+<section><h2>Device status</h2><div id="status">No data yet</div></section>
+<section><h2>Log</h2><pre id="log"></pre></section>
+<script>
+const SERVICE='12345678-1234-5678-1234-56789abcdef0';
+const UUID={cmd:'12345678-1234-5678-1234-56789abcdef1',cfg:'12345678-1234-5678-1234-56789abcdef2',status:'12345678-1234-5678-1234-56789abcdef3'};
+const $=id=>document.getElementById(id);
+const enc=new TextEncoder(),dec=new TextDecoder();
+let device,chars={},queue=Promise.resolve();
+
+const log=m=>{$('log').textContent=new Date().toLocaleTimeString()+'  '+m+'\n'+$('log').textContent};
+// Android allows one GATT operation at a time, so run them in order
+const run=(label,op)=>queue=queue.then(op).then(()=>log(label+' OK')).catch(e=>log(label+' failed: '+e.message));
+
+function setLive(live){
+  document.body.classList.toggle('live',live);
+  $('stateText').textContent=live?'Connected to '+(device.name||'device'):'Not connected';
+  document.querySelectorAll('.ctl').forEach(el=>el.disabled=!live);
+  $('disconnect').disabled=!live;
+  $('connect').disabled=live;
+}
+const bubble=(text,mine)=>{
+  const p=document.createElement('p');
+  p.textContent=text;if(mine)p.className='me';
+  $('chat').append(p);$('chat').scrollTop=$('chat').scrollHeight;
+};
+const show=v=>{const t=dec.decode(v);$('status').textContent=t||'(empty)';if(t)bubble(t,false)};
+function sendMessage(){
+  const t=$('msg').value.trim();
+  if(!t) return;
+  $('msg').value='';
+  run('Send message',async()=>{await chars.cmd.writeValueWithResponse(enc.encode(t));bubble(t,true)});
+}
+
+$('connect').onclick=async()=>{
+  if(!navigator.bluetooth) return log('Web Bluetooth not available. Use Chrome on Android over HTTPS.');
+  try{
+    const opts=$('all').checked?{acceptAllDevices:true,optionalServices:[SERVICE]}:{filters:[{services:[SERVICE]}]};
+    device=await navigator.bluetooth.requestDevice(opts);
+    device.addEventListener('gattserverdisconnected',onLost);
+    $('stateText').textContent='Connecting…';
+    const server=await device.gatt.connect();
+    const service=await server.getPrimaryService(SERVICE);
+    for(const k in UUID) chars[k]=await service.getCharacteristic(UUID[k]);
+    setLive(true);log('Connected');
+    chars.status.addEventListener('characteristicvaluechanged',e=>{show(e.target.value);log('Notification received')});
+    await run('Subscribe to status',()=>chars.status.startNotifications());
+  }catch(e){
+    log('Connect failed: '+e.message);
+    if(device?.gatt.connected) device.gatt.disconnect();
+    setLive(false);
+  }
+};
+function onLost(){setLive(false);log('Disconnected')}
+$('disconnect').onclick=()=>device.gatt.disconnect();
+
+let on=false;
+function paint(){
+  const v=$('level').value/100,l=$('lamp');
+  l.style.color=on?'#713f12':'#cbd5e1';
+  l.style.background=on?`rgb(254,${Math.round(243-v*29)},${Math.round(199-v*130)})`:'#ffffff14';
+  l.style.boxShadow=on?`0 0 ${12+v*28}px rgba(253,224,71,${.3+v*.4})`:'none';
+}
+// the lamp changes only after the device accepts the write
+const write=(key,bytes,label)=>run(label,async()=>{
+  await chars[key].writeValueWithResponse(bytes);
+  if(bytes[0]===1){on=bytes[1]===1;paint();navigator.vibrate?.(40)}
+  if(bytes[0]===2) paint();
+});
+document.querySelectorAll('[data-cmd]').forEach(b=>b.onclick=()=>write('cmd',Uint8Array.of(1,+b.dataset.cmd),b.textContent));
+$('send').onclick=sendMessage;
+$('msg').onkeydown=e=>{if(e.key==='Enter')sendMessage()};
+$('level').oninput=e=>$('levelOut').textContent=e.target.value;
+$('level').onchange=e=>write('cmd',Uint8Array.of(2,+e.target.value),'Set level '+e.target.value);
+$('save').onclick=()=>write('cfg',enc.encode($('cfg').value),'Save setting');
+$('read').onclick=()=>run('Read setting',async()=>{$('cfg').value=dec.decode(await chars.cfg.readValue())});
+
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
